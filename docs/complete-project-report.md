@@ -1,12 +1,14 @@
-# Team A pgvector analytics: consolidated project report
+# Team A query monitoring and flagging: consolidated project report
 
-**Team:** Rahul and Deepti · **Status:** implementation and synthetic evaluation complete; instructor data pending · **Updated:** 2026-12-22
+**Team:** Rahul and Deepti · **Status:** local query demo and synthetic analytics available; instructor data pending · **Updated:** 2026-12-22
 
 ## 1. Problem and objective
 
-Vector stores contain document text, metadata and numerical embeddings, while application traffic can obscure who retrieved which records. Team A built a local PostgreSQL/pgvector assessment tool that reports data quality, governance risk, and usage behavior. The assignment requires explainable metrics and findings, an unfamiliar-file walkthrough, a portability roadmap, and evidence from planted test cases. Operational latency and index health were left outside the build. The original [assessment and decisions](../pgvector-analytics-master-brief.md) and [ranked metric catalog](metrics-catalog.md) give the detailed requirements and formulas.
+The main goal is to monitor each user query and flag requests that need review before pgvector retrieval. The local app checks query wording and earlier actor behavior, displays labels and reasons, and records a decision without raw query text. Data validation, loading, and batch analytics prepare the records and historical context; the saved dashboard presents that supporting analysis. A flag is a review signal, not an access-control decision. The original [assessment and decisions](../pgvector-analytics-master-brief.md) and [ranked metric catalog](metrics-catalog.md) describe the supporting metrics and formulas.
 
 ## 2. System built
+
+In **Classify and search**, the app combines deterministic text and history checks with local MiniLM similarity against labeled risky and benign examples, stores a redacted decision in PostgreSQL, then performs semantic search with [pgvector](../vdbanalytics/search.py) and attaches the search outcome. It reuses the query embedding for retrieval. **Query monitor** shows recent verdicts, rule evidence, baseline, latency, and result IDs. **Data dashboard** shows supporting saved batch analysis. The demo's actor fields are self-supplied because no authentication provider is configured. [App](../app.py) · [Query flagging guide](../README.md)
 
 The project runs PostgreSQL 17 with pgvector 1.0.0 in Docker. A Python CLI accepts record and access-log paths in canonical JSONL, plus an explicit YAML field mapping for renamed columns. It validates input, records rejected lines without copying raw content into rejection reasons, and stores accepted rows in `collections`, `records`, and `access_events` with a load ID. The analyzer reads one load from PostgreSQL and writes the required `findings.jsonl` and `scorecard.json`. It renders a short `report.html` and an interactive `dashboard.html` from those JSON outputs. The HTML outputs are presentation layers; the JSON files remain the evidence of record. [Loader](../vdbanalytics/load.py) · [Analyzer](../vdbanalytics/analyze.py) · [HTML report](../vdbanalytics/report.py) · [Dashboard](../vdbanalytics/dashboard.py)
 

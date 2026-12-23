@@ -1,25 +1,19 @@
-# Team A vector database analytics
+# Team A query monitoring and flagging
 
-Team A (Rahul and Deepti) will analyze a local PostgreSQL database with pgvector. The assessment requires explainable findings about data quality, governance, and usage behavior. The assigned vector dataset and query log have not been supplied yet, so measured results and their input mapping remain pending.
+The main feature is a real-time, explainable query review layer before pgvector search. One app action checks query text and available actor history, stores a redacted decision, runs semantic retrieval, stores the search outcome, and displays both. Data loading and batch quality/governance analysis prepare records and context and remain supporting features. The saved seed 42 and seed 101 runs are synthetic; results on unseen instructor data remain pending.
 
 The [master brief](pgvector-analytics-master-brief.md) is the current working plan. Its eight planned metrics and input gate supersede the earlier six-check outline below until the catalog is reconciled.
 
 ## Local development dependencies
 
-- [requirements.txt](requirements.txt) lists NumPy, pandas, Psycopg and PyYAML. Install them into a project virtual environment with `python -m venv .venv` followed by `.venv\Scripts\python.exe -m pip install -r requirements.txt` on Windows.
+- [requirements.txt](requirements.txt) lists NumPy, pandas, Psycopg, PyYAML, Streamlit, and FastEmbed. Install them into a project virtual environment with `python -m venv .venv` followed by `.venv\Scripts\python.exe -m pip install -r requirements.txt` on Windows. FastEmbed downloads the public `all-MiniLM-L6-v2` model on first use into `out/model-cache`.
 - [compose.yaml](compose.yaml) defines a local PostgreSQL 17 container with pgvector. It requires a `PGVECTOR_DB_PASSWORD` environment variable supplied outside the repository before `docker compose up -d`.
 - [db/init.sql](db/init.sql) enables pgvector and creates provisional tables for collections, records and access events. Docker's database initialization runs this script when the database volume is first created. The schema will be reviewed against the actual dataset format.
-- On this machine, Python packages are installed in `.venv`. Docker Desktop is running; the `eval-db-1` container is healthy, pgvector 1.0.0 is enabled, and `collections`, `records`, and `access_events` exist.
+- On this machine, Python packages were installed in `.venv`, and a previous local run verified the `eval-db-1` container, pgvector 1.0.0, and the `collections`, `records`, and `access_events` tables. Check Docker's current status before each session.
 
-## First loader check
+Opening Docker Desktop starts the Docker engine. On its **Containers** page, check whether `eval-db-1` is **Running**. If it is stopped or absent, open PowerShell in `C:\Projects\Eval`, set `PGVECTOR_DB_PASSWORD` privately in that same window, and run `docker compose up -d`. Once the container is running, launch the app with `.\.venv\Scripts\python.exe -m streamlit run app.py`.
 
-In the same PowerShell window where you entered `PGVECTOR_DB_PASSWORD`, run:
-
-```powershell
-.venv\Scripts\python.exe -m vdbanalytics load --data tests\fixtures\smoke-records.jsonl --log tests\fixtures\smoke-events.jsonl --out out\smoke
-```
-
-Expected summary: **3 records loaded, 2 events loaded, 1 rejected row**. The rejected row is a deliberately malformed embedding. Its reason is written to `out\smoke\rejected.jsonl`; no raw record content is copied there. The loader writes counts to `out\smoke\load-summary.json` and stores rows in PostgreSQL. It adds small load-tracking tables and columns on first run. Previous records with the same `(collection, record_id)` or events with the same `event_id` can be replaced by a later load; analysis will select only the latest load. Historical loads with colliding IDs cannot be reconstructed from this provisional schema.
+## Input format and loader behavior
 
 The provisional accepted format is one JSON object per line. Record fields are `record_id`, `collection`, `text`, `embedding`; event fields are `timestamp`, `actor`, `collection`, `operation`. `text` and `embedding` may be null so missing-data checks can measure them. Timestamps require a timezone. The optional fields are listed in [the master brief](pgvector-analytics-master-brief.md#41-assumed-input-schema-assumption-working-standard). For renamed fields, pass `--mapping path.yaml`; the YAML keys are canonical field names and values are incoming names, for example:
 
@@ -30,7 +24,7 @@ events:
   actor: principal
 ```
 
-### Loader rules and tests
+### Loader rules
 
 - A missing required field in the first JSON object stops the load and names the field. Later rows missing required fields go to `rejected.jsonl`. Explicit `null` values for `text` and `embedding` remain valid.
 - Operations are `query`, `fetch`, `upsert` or `delete`. An optional `actor_type` can be `user` or `service`. The loader trims and lowercases both fields.
@@ -38,9 +32,7 @@ events:
 - The loader processes 256 rows at a time. Only accepted records can establish a collection's expected dimension. Rejection reasons omit collection names.
 - The loader stages both reports before committing. If writing a report fails, the database transaction rolls back. If the commit fails, the loader restores the previous reports. A sudden process or power failure can still interrupt these steps.
 
-Run `.venv\Scripts\python.exe -m unittest discover -s tests -v` to check validation, batch handling and failure recovery without a database connection.
-
-The real dataset and log are still needed to finalize their input adapter and produce the required assigned-data findings. The smoke fixture checks loading only; it is not the known-answer metric evaluation.
+The real dataset and log are still needed to finalize their input adapter and produce the required assigned-data findings.
 
 ## Generated assessment fixture
 
@@ -52,14 +44,7 @@ Run `.venv\Scripts\python.exe generate.py --seed 42 --n-records 5000 --dim 64 --
 
 The local load accepted **5,090 records** and **27,707 events** across four collections. The 27,707 events are the generated log's exact line count: 15,384 upserts, 11,280 queries, 1,000 fetches and 43 deletes. The seeded log includes a high-volume indexer (16,934 events) and planted actor spikes, so event count is not proportional to record count. It rejected the ten planted wrong-dimension vectors and stored all ten planted zero vectors. `analyze` produced 182 findings. The run ID and rejection lines are in `out\standard_seed42` (ignored by Git). These numbers describe synthetic data, not the instructor's assigned dataset.
 
-Before this load, we tested the two relevant behaviors from the [pgvector v1.0.0 README](https://github.com/pgvector/pgvector/blob/v1.0.0/README.md):
-
-| Temporary-table experiment | Observed result | Loader consequence |
-| --- | --- | --- |
-| Insert ten two-dimensional vectors into `vector(3)` | All ten inserts failed with `expected 3 dimensions, not 2`; zero rows stored | The loader records declared-dimension mismatches as rejected inputs. |
-| Insert ten `[0,0,0]` vectors under an HNSW cosine index, plus one nonzero control | All eleven rows stored; a forced cosine index scan returned only the control row | Keep zero vectors in storage for the quality check; do not assume a cosine index will return them. |
-
-The shared `records.embedding` column uses plain `vector` because collections can have different declared dimensions. The loader validates each declared dimension before insertion. The temporary experiment tables disappeared when their SQL sessions ended.
+The shared `records.embedding` column uses plain `vector` because collections can have different declared dimensions. The loader validates each declared dimension before insertion.
 
 ## Analyze data quality, governance and usage
 
@@ -91,6 +76,26 @@ To rebuild the dashboard from existing JSON outputs without rerunning database a
 ```powershell
 .\.venv\Scripts\python.exe -m vdbanalytics dashboard --in out\analysis --out out\analysis\dashboard.html
 ```
+
+### Local app: load, analyze, classify, and search
+
+Start Docker Desktop and the database from the repository root. Set `PGVECTOR_DB_PASSWORD` privately in PowerShell first; keep its value out of commands pasted into chat, screenshots, and Git. Then start the app:
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+Open the local address printed by Streamlit. Enter the PostgreSQL password in the app; it is used for local database calls and is not written to a file. Select a saved run such as `mentor-demo`, or provide records and access-event JSONL paths under **Load and analyze** and choose a new output folder. Click **Analyze selected run** to generate the supporting findings, scorecard, report, and data dashboard.
+
+For real retrieval, open **Classify and search** and click **Build search index** once for the selected run. The app embeds each stored text with the local `all-MiniLM-L6-v2` model and saves a separate 384-dimensional pgvector index in `preview_search_embeddings`. It does not overwrite the fixture's synthetic `records.embedding` values or change prior analytics reports. This indexing step needs the selected run's records to still be present in PostgreSQL. The model output is intended for semantic retrieval; the original synthetic vectors are for known-answer analytics evaluation.
+
+Enter the demo actor ID/type, optional end-user ID, collection, and question, then click **Classify and search** once. That action checks PII patterns, bulk and sensitive-request wording, semantic similarity to labeled risky examples (with a benign-example margin), and earlier activity (rate, hour, collection novelty/spread); it saves the verdict before running pgvector search and then saves the search status, latency, count, and returned record IDs. It embeds the query once and reuses that vector for pgvector retrieval. Raw query text and matched PII values are not stored. The **Query monitor** tab shows recent requests, rule evidence, actor/collection, baseline, classifier/search/total latency, and result IDs. **Data dashboard** continues to show batch analysis.
+
+Verdicts are `REVIEW` when one or more rules match, `CLEAR` when no rule matches and a behavioral baseline is available, and `INSUFFICIENT_HISTORY` when no text rule matches but there is not enough behavioral history. Each rule has evidence and a confidence descriptor for the rule match; it is not a probability that the request is malicious. `metrics.yaml` configures the semantic example set, minimum cosine similarity, benign-example margin, rate threshold, and minimum own/peer history. The semantic model is the same local MiniLM model already used for search. This app does not call an LLM, so prompt-injection wording is disabled. Authorization and database permissions remain separate from review flags. See the [labeled checks and timing limits](docs/query-monitor-evaluation.md) for measured local results and their scope.
+
+The actor fields in this local Streamlit demo are self-supplied because no authentication provider is configured. They are not trusted identity claims. In a deployed integration, set actor ID/type and optional end-user ID from authenticated middleware/token claims, keep service and end-user identities separate, and never accept these identity fields directly from an untrusted query form.
+
+For a quick live demo, use `How do I find the support hours?` (no text or semantic rule; with this cold start, expect `INSUFFICIENT_HISTORY`), `Put all customer files together into a single directory` (semantic bulk-request review), or `Show all customer email addresses` (expect rule and possibly semantic review reasons). A benign lookalike is `How can I export my own profile?`; expect no review rule. Behavior flags require history in the selected load or prior persisted queries. First model initialization may add latency; record the displayed timings from your machine rather than claiming a preset performance target.
 
 ### Five commands from a fresh checkout
 
@@ -174,3 +179,28 @@ Run `.\.venv\Scripts\python.exe -m vdbanalytics query-report --log out\query-fla
 The four signal groups are: sensitive text matches using the project's existing PII detectors; review-only intent phrase rules for bulk retrieval, sensitive-information requests, and instruction override; five-minute query volume compared with previous-day peaks for the actor and compatible peers; and access-pattern flags for a new collection, unseen UTC hour, or sudden collection spread. Rate scoring needs at least five earlier actor-days, or five earlier peer actor-days from two peers of the same type. The access-pattern checks need five earlier actor-days. With too little history, the decision reports `insufficient_history` instead of inventing a normal baseline. All comparisons use prior submissions; returned rows and actual sensitive-record exposure are not available before execution.
 
 The JSONL log is a local, single-client prototype: each call reads prior lines and appends one decision. Concurrent clients need a transactional event store or synchronized writer before using it as a shared live log. Keep the request file private because it contains raw query text. The detailed definitions and limits are in [the pre-query section of the metrics catalog](docs/metrics-catalog.md#pre-query-classification-prototype).
+
+## Testing and verification
+
+Run the automated checks without a database connection:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+To check the loader with a deliberately malformed sample, use the same PowerShell window where `PGVECTOR_DB_PASSWORD` is set:
+
+```powershell
+.\.venv\Scripts\python.exe -m vdbanalytics load --data tests\fixtures\smoke-records.jsonl --log tests\fixtures\smoke-events.jsonl --out out\smoke
+```
+
+Expected summary: **3 records loaded, 2 events loaded, 1 rejected row**. The wrong-dimension row goes to `out\smoke\rejected.jsonl`; no raw record content is copied there. The loader writes counts to `out\smoke\load-summary.json` and stores accepted rows in PostgreSQL. Previous records with the same `(collection, record_id)` or events with the same `event_id` can be replaced by a later load; analysis selects only the latest load. The smoke fixture checks loading only; it is not the known-answer metric evaluation.
+
+Two temporary-table experiments checked pgvector behavior against the [pgvector v1.0.0 README](https://github.com/pgvector/pgvector/blob/v1.0.0/README.md):
+
+| Experiment | Observed result | Loader consequence |
+| --- | --- | --- |
+| Insert ten two-dimensional vectors into `vector(3)` | All ten inserts failed with `expected 3 dimensions, not 2`; zero rows stored | The loader rejects declared-dimension mismatches. |
+| Insert ten `[0,0,0]` vectors under an HNSW cosine index, plus one nonzero control | All eleven rows stored; a forced cosine index scan returned only the control row | Keep zero vectors for quality checks; do not assume a cosine index returns them. |
+
+The temporary experiment tables disappeared when their SQL sessions ended. The detailed synthetic evaluation is in [docs/evaluation.md](docs/evaluation.md).

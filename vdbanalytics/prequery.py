@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter, defaultdict
 from datetime import timedelta
@@ -47,6 +48,55 @@ def load_detectors(path: Path):
         raise InputError("Invalid PII settings in metrics file") from exc
 
 
+def load_query_policy(path: Path):
+    """Load explicit query-monitor thresholds from metrics.yaml."""
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            settings = yaml.safe_load(stream)["query_monitoring"]
+        required = {"rate_threshold", "min_own_days", "min_peer_days", "min_peers",
+                    "llm_consumes_content", "semantic"}
+        if set(settings) != required:
+            raise ValueError("Unexpected query monitoring settings")
+        if any(type(settings[key]) is not int or settings[key] < 1
+               for key in ("min_own_days", "min_peer_days", "min_peers")):
+            raise ValueError("History thresholds must be positive integers")
+        if not isinstance(settings["rate_threshold"], (int, float)) or settings["rate_threshold"] <= 0:
+            raise ValueError("Rate threshold must be positive")
+        if type(settings["llm_consumes_content"]) is not bool:
+            raise ValueError("llm_consumes_content must be boolean")
+        semantic = settings["semantic"]
+        if set(semantic) != {"enabled", "min_similarity", "min_benign_margin",
+                             "examples", "benign_examples"}:
+            raise ValueError("Invalid semantic review policy fields")
+        if type(semantic["enabled"]) is not bool:
+            raise ValueError("semantic.enabled must be boolean")
+        for key in ("min_similarity", "min_benign_margin"):
+            value = semantic[key]
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or not -1 <= value <= 1:
+                raise ValueError(f"semantic.{key} must be a finite cosine threshold")
+        if semantic["min_benign_margin"] < 0:
+            raise ValueError("semantic.min_benign_margin must not be negative")
+        if not isinstance(semantic["examples"], dict) or not semantic["examples"]:
+            raise ValueError("semantic.examples must contain labeled risky examples")
+        example_texts = []
+        for label, examples in semantic["examples"].items():
+            if not isinstance(label, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", label):
+                raise ValueError("Semantic example labels must be lowercase identifiers")
+            if not isinstance(examples, list) or not examples or any(
+                    not isinstance(text, str) or not text.strip() or len(text) > 1000 for text in examples):
+                raise ValueError("Each semantic label needs non-empty examples of at most 1000 characters")
+            example_texts.extend(examples)
+        benign = semantic["benign_examples"]
+        if not isinstance(benign, list) or not benign or any(
+                not isinstance(text, str) or not text.strip() or len(text) > 1000 for text in benign):
+            raise ValueError("Semantic review needs non-empty benign examples of at most 1000 characters")
+        if len(set(example_texts + benign)) != len(example_texts + benign):
+            raise ValueError("Semantic examples must be unique")
+        return settings
+    except (yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
+        raise InputError("Invalid query monitoring settings in metrics file") from exc
+
+
 def _event(value, *, request=False):
     if not isinstance(value, dict):
         raise InputError("Query and history entries must be JSON objects")
@@ -89,6 +139,14 @@ def load_history(path: Path):
     return rows
 
 
+def access_events_to_history(rows):
+    """Map loaded query events into the classifier's redacted history format."""
+    return [{"query_id": f"db:{event_id}", "timestamp": occurred_at.isoformat(),
+             "actor": actor, "collection": collection,
+             "actor_type": actor_type or "unknown", "on_behalf_of": end_user}
+            for event_id, occurred_at, actor, collection, end_user, actor_type in rows]
+
+
 def _subject(event):
     return event["on_behalf_of"] or event["actor"]
 
@@ -121,7 +179,10 @@ def _robust_score(observed, samples):
     return max(0, 0.6745 * (observed - center) / scale), center, scale
 
 
-def classify_query(value, history, detectors, minimum=1):
+def classify_query(value, history, detectors, minimum=1, *, llm_consumes_content=False,
+                   rate_threshold=RATE_THRESHOLD, min_own_days=MIN_OWN_DAYS,
+                   min_peer_days=MIN_PEER_DAYS, min_peers=MIN_PEERS,
+                   semantic_matches=()):
     """Return a safe-to-log decision using only earlier query submissions."""
     current = _event(value, request=True)
     prior = [_event(item) for item in history]
@@ -139,10 +200,15 @@ def classify_query(value, history, detectors, minimum=1):
     if pii_types:
         labels.append("sensitive_text_present")
         reasons.append("Query text matches " + ", ".join(pii_types) + " detector(s); values omitted")
-    for label, pattern in INTENT_RULES.items():
+    applicable_rules = {key: pattern for key, pattern in INTENT_RULES.items()
+                        if key != "instruction_override_candidate" or llm_consumes_content}
+    for label, pattern in applicable_rules.items():
         if pattern.search(current["query_text"]):
             labels.append(label)
             reasons.append(f"Query wording matches the {label} review rule")
+    for match in semantic_matches:
+        labels.append(match["label"])
+        reasons.append(match["evidence"])
 
     subject = _subject(current)
     group = _group(current)
@@ -161,10 +227,10 @@ def classify_query(value, history, detectors, minimum=1):
            if who == subject and kind == group]
     peers = [(who, _peaks(items)) for (who, kind, _), items in previous_days.items()
              if who != subject and kind == group]
-    peer_ok = len(peers) >= MIN_PEER_DAYS and len({who for who, _ in peers}) >= MIN_PEERS
+    peer_ok = len(peers) >= min_peer_days and len({who for who, _ in peers}) >= min_peers
     observed = len(recent) + 1
     rate_references = {}
-    if len(own) >= MIN_OWN_DAYS:
+    if len(own) >= min_own_days:
         rate_references["own"] = _robust_score(observed, [peak[0] for peak in own])
     if peer_ok:
         rate_references["peers"] = _robust_score(observed, [peak[0] for _, peak in peers])
@@ -172,14 +238,14 @@ def classify_query(value, history, detectors, minimum=1):
         weights = {"own": 0.7, "peers": 0.3}
         score = sum(weights[name] * result[0] for name, result in rate_references.items()) / sum(
             weights[name] for name in rate_references)
-        if score >= RATE_THRESHOLD:
+        if score >= rate_threshold:
             labels.append("rate_anomaly")
             refs = "; ".join(f"{name} median peak {result[1]:g}" for name, result in rate_references.items())
             reasons.append(f"{observed} queries in five minutes; {refs}; robust score {score:.2f}")
     else:
         score = None
 
-    if len(own) >= MIN_OWN_DAYS:
+    if len(own) >= min_own_days:
         if current["collection"] not in {item["collection"] for item in actor_earlier}:
             labels.append("unusual_collection")
             reasons.append(f"First observed query to collection {current['collection']} after {len(own)} earlier actor-days")
@@ -193,16 +259,28 @@ def classify_query(value, history, detectors, minimum=1):
             labels.append("collection_spread")
             reasons.append(f"{spread} collections in five minutes versus earlier daily peak {prior_peak}")
 
+    baseline_status = ("own_and_peers" if "own" in rate_references and "peers" in rate_references
+                       else "own" if "own" in rate_references
+                       else "peers" if "peers" in rate_references else "insufficient_history")
+    semantic_details = {match["label"]: match for match in semantic_matches}
+    rules = [{"label": label, "evidence": reason,
+              "confidence": "high" if label in {"sensitive_text_present", "bulk_extraction_request",
+                  "sensitive_information_request", "instruction_override_candidate"} else "provisional"}
+             for label, reason in zip(labels, reasons)]
+    for rule in rules:
+        if rule["label"] in semantic_details:
+            rule.update({key: semantic_details[rule["label"]][key]
+                         for key in ("similarity", "benign_similarity", "margin", "threshold")})
+    verdict = "REVIEW" if labels else "CLEAR" if baseline_status != "insufficient_history" else "INSUFFICIENT_HISTORY"
     return {
         "query_id": current["query_id"], "timestamp": current["timestamp"].isoformat(),
         "actor": current["actor"], "on_behalf_of": current["on_behalf_of"],
         "actor_type": current["actor_type"], "collection": current["collection"],
-        "flagged": bool(labels), "labels": labels, "reasons": reasons,
+        "verdict": verdict, "flagged": bool(labels), "labels": labels, "reasons": reasons,
+        "rules": rules,
         "pii_types": pii_types, "queries_in_five_minutes": observed,
         "rate_score": round(score, 3) if score is not None else None,
-        "baseline_status": ("own_and_peers" if "own" in rate_references and "peers" in rate_references
-                            else "own" if "own" in rate_references
-                            else "peers" if "peers" in rate_references else "insufficient_history"),
+        "baseline_status": baseline_status,
         "own_prior_days": len(own), "peer_actor_days": len(peers),
     }
 

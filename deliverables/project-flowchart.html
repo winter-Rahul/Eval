@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Team A · query monitoring and flagging flow</title>
+<style>
+  :root{font:16px/1.5 system-ui,sans-serif;color:#e9f2ff;background:#0b1526}
+  *{box-sizing:border-box}body{max-width:1200px;margin:auto;padding:36px 22px}
+  h1{font-size:clamp(28px,4vw,46px);margin:0 0 5px}p{color:#b8c9df}
+  .eyebrow{color:#65e4c6;font-weight:700;letter-spacing:.14em;text-transform:uppercase;font-size:12px}
+  .flow{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:18px;margin:38px 0 28px;align-items:stretch}
+  button.node{position:relative;border:1px solid #3c5474;background:#142640;color:inherit;border-radius:18px;padding:22px 16px;text-align:left;cursor:pointer;min-height:175px;transition:.2s}
+  button.node:hover,button.node:focus-visible,button.node.active{border-color:#65e4c6;transform:translateY(-3px);outline:none;background:#1b3450}
+  .node:not(:last-child)::after{content:"→";position:absolute;right:-17px;top:42%;color:#65e4c6;font-size:26px;z-index:2}
+  .number{color:#65e4c6;font-size:13px;font-weight:700}.node strong{display:block;font-size:20px;margin:11px 0 6px}.node small{color:#b8c9df;font-size:13px}
+  .detail{border:1px solid #3c5474;border-radius:18px;background:#101e33;padding:22px 26px;min-height:160px}
+  .detail h2{margin:0 0 4px;font-size:22px}.detail p{margin:5px 0}.detail code,code{background:#213a58;border-radius:5px;padding:2px 5px;color:#b6fbe9}
+  .lanes{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:25px}.lane{border-left:3px solid #65e4c6;background:#142640;padding:10px 15px;border-radius:4px}.lane:nth-child(2){border-color:#ffcc77}.lane:nth-child(3){border-color:#ac9aff}
+  .lane strong{display:block}.lane span{color:#b8c9df;font-size:14px}
+  footer{font-size:13px;color:#8fa4bf;margin-top:26px}
+  @media(max-width:850px){.flow{grid-template-columns:1fr;gap:13px}.node{min-height:unset!important}.node:not(:last-child)::after{content:"↓";right:50%;top:auto;bottom:-21px}.lanes{grid-template-columns:1fr}}
+</style>
+<div class="eyebrow">Team A · Live query flow</div>
+<h1>Monitor and flag each user query</h1>
+<p>The main decision happens before pgvector retrieval. Select a stage to see what happens to a submitted query.</p>
+<main>
+  <div class="flow" aria-label="Project data flow">
+    <button class="node active" data-step="0"><span class="number">01 · SUBMIT</span><strong>User query</strong><small>Question + actor + collection + time</small></button>
+    <button class="node" data-step="1"><span class="number">02 · CONTEXT</span><strong>Earlier history</strong><small>Prior query events and decisions</small></button>
+    <button class="node" data-step="2"><span class="number">03 · CLASSIFY</span><strong>Flag engine</strong><small>Fast rules + semantic matches + history</small></button>
+    <button class="node" data-step="3"><span class="number">04 · RECORD</span><strong>PostgreSQL log</strong><small>Decision + result; no raw query text</small></button>
+    <button class="node" data-step="4"><span class="number">05 · USE</span><strong>Search + review</strong><small>pgvector results; query report</small></button>
+  </div>
+  <section class="detail" aria-live="polite"><h2 id="detail-title"></h2><p id="detail-body"></p><p id="detail-file"></p></section>
+  <div class="lanes">
+    <div class="lane"><strong>Prerequisite: clean data</strong><span>Validate vectors and fields before building the search index.</span></div>
+    <div class="lane"><strong>Prerequisite: history</strong><span>Load earlier access events to support rate, hour and collection baselines.</span></div>
+    <div class="lane"><strong>Supporting dashboard</strong><span>Shows saved data analysis. Query flags are monitored through the decision log and query report.</span></div>
+  </div>
+</main>
+<footer>A flag means “review this query.” The current app still performs the search; it does not enforce access permissions.</footer>
+<script>
+const stages=[
+  ["Submit a question","The user supplies query text, actor, actor type and collection in the Streamlit app. The app adds a timestamp and query ID.","UI: app.py → Classify and search"],
+  ["Get earlier context","The app reads earlier query events from the selected load and prior monitored decisions from PostgreSQL. Only earlier events form a behavioral baseline.","Code: app.py + vdbanalytics/query_monitor.py"],
+  ["Flag before retrieval","The app checks PII and intent rules, compares the query embedding with labeled risky and benign examples using similarity and margin thresholds, then checks rate, hour and collection history. Prompt injection stays off unless an LLM consumes the content.","Code: vdbanalytics/prequery.py + vdbanalytics/semantic.py"],
+  ["Record the decision","The app stores a redacted decision in PostgreSQL before retrieval, then attaches search status, timing, result count and record IDs. Raw query text and matched PII are omitted.","Code: vdbanalytics/query_monitor.py"],
+  ["Search and inspect","After classification, pgvector ranks matching records through a separate text-embedding index. The Query monitor tab shows recent decisions, reasons, baseline, latency and search outcome. The Data dashboard shows supporting batch analysis.","Code: vdbanalytics/search.py · UI: app.py"]
+];
+function select(i){document.querySelectorAll('.node').forEach((n,j)=>n.classList.toggle('active',i===j));document.getElementById('detail-title').textContent=stages[i][0];document.getElementById('detail-body').textContent=stages[i][1];document.getElementById('detail-file').textContent=stages[i][2]}
+document.querySelectorAll('.node').forEach(n=>n.addEventListener('click',()=>select(Number(n.dataset.step))));select(0);
+</script>
+</html>

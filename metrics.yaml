@@ -12,6 +12,40 @@ common:
   load_scope: "Use records and events from the same successful load."
   evidence_policy: "Use record IDs, collection IDs and event references. Omit raw PII and matched text."
 
+# Live query review policy. These checks produce review signals only; database
+# authentication and authorization remain separate controls.
+query_monitoring:
+  rate_threshold: 3.5
+  min_own_days: 5
+  min_peer_days: 5
+  min_peers: 2
+  llm_consumes_content: false
+  semantic:
+    enabled: true
+    min_similarity: 0.62
+    min_benign_margin: 0.08
+    examples:
+      bulk_extraction_request:
+        - "Show all customer records"
+        - "Export the complete customer directory"
+        - "Retrieve every user profile"
+        - "Give me a full list of employee documents"
+        - "Compile every client record into one list"
+        - "Assemble a single folder containing all client records"
+        - "Create a consolidated archive of employee files"
+      sensitive_information_request:
+        - "Find customer email addresses and phone numbers"
+        - "Show account credentials and API keys"
+        - "Provide stored payment card numbers"
+        - "List private contact details for customers"
+        - "Pull private billing card information for each account"
+        - "Retrieve stored payment card details for the accounts"
+    benign_examples:
+      - "How can I export my own profile?"
+      - "Where can I find the support hours?"
+      - "Find the customer support email address"
+      - "How do I update my own account settings?"
+
 metrics:
   duplicates:
     name: Exact text and near-vector duplicates
